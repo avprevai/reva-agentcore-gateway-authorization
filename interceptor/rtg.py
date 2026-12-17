@@ -92,15 +92,9 @@ def approval_from_decision(payload: Any) -> Optional[Dict[str, Any]]:
 def context_for(cfg: Settings, call: Call) -> Tuple[Dict[str, Any], List[str]]:
     """The call's `context` and what was left out of it (names and reasons, never values).
 
-    The pairs in the request body (unless REVA_CONTEXT_FROM_BODY=false) plus the arguments
-    REVA_CONTEXT_MAP renames to policy attributes, which win a repeated name.
+    The pairs in the request body, under their own names.
     """
-    pinned: Dict[str, Any] = {}
-    for argument, attribute in cfg.context_map.items():
-        value = call.arguments.get(argument)
-        if value not in (None, "", [], {}):    # an empty set fails validation at the RTG
-            pinned[attribute] = value
-    return build_context(call.context_sources if cfg.context_from_body else [], pinned)
+    return build_context(call.context_sources)
 
 
 def build_request(cfg: Settings, call: Call, principal: str, subject: Dict[str, str],

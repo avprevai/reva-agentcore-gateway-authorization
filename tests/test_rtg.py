@@ -12,10 +12,10 @@ from interceptor.rtg import (ALLOW, CONDITIONAL, OPERATIONAL, POLICY_DENY, REJEC
 from .support import TOKEN, TRACE, FakeRTG, settings
 
 
-def tool_call(**arguments):
+def tool_call():
     return Call(kind="tool", action="invokeTool",
                 resource={"type": "Tool", "id": "srv/tool", "name": "tool"},
-                prompt='{"q":1}', target="srv", span_key="k", arguments=arguments)
+                prompt='{"q":1}', target="srv", span_key="k")
 
 
 USER = {"type": "User", "id": "u1"}
@@ -61,15 +61,11 @@ class BuildRequest(unittest.TestCase):
         self.assertNotIn("principal", a2a)
         self.assertEqual(a2a["threadId"], "t1")
 
-    def test_context_map_lifts_arguments_and_drops_empty_values(self):
-        cfg = settings(REVA_CONTEXT_MAP='{"countries": "Org_req_countries", "years": "Org_req_years",'
-                                        ' "clients": "Org_req_clients", "n": "Org_n"}')
-        call = tool_call(countries=["ES", "FR"], years=[], clients="", n=0)
-        context = body_for(cfg, call=call)["rtg/a2a"]["context"]
-        self.assertEqual(context["Org_req_countries"], ["ES", "FR"])
-        self.assertEqual(context["Org_n"], 0)                 # zero is a value, not empty
-        self.assertNotIn("Org_req_years", context)            # an empty set fails validation
-        self.assertNotIn("Org_req_clients", context)
+    def test_the_calls_pairs_are_the_context_under_their_own_names_and_empty_sets_are_left_out(self):
+        call = tool_call()
+        call.context_sources = [{"countries": ["ES", "FR"], "years": [], "n": 0}]
+        context = body_for(settings(), call=call)["rtg/a2a"]["context"]
+        self.assertEqual(context, {"countries": ["ES", "FR"], "n": 0})   # zero is a value, not empty
 
     def test_groups_become_a_user_entity_with_group_parents(self):
         body = body_for(settings(), groups=["admins", "eu"])

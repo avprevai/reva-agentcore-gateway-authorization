@@ -49,7 +49,6 @@ class Call:
     target: str
     span_key: str
     thread_hint: str = ""
-    arguments: Dict[str, Any] = field(default_factory=dict)
     role: str = ""                  # transmission role; empty → decide picks a default
     # Name/value pairs lifted from the request body, least specific first (see context.py).
     context_sources: List[Dict[str, Any]] = field(default_factory=list)
@@ -170,7 +169,7 @@ def _classify_mcp(env: Envelope, cfg: Settings) -> Result:
         prompt=clip_utf8(prompt, cfg.prompt_max_bytes), target=target,
         span_key="|".join(("tools/call", name, canonical_json(arguments),
                            _jsonrpc_id(body))),
-        arguments=arguments, context_sources=_dicts(context_sources),
+        context_sources=_dicts(context_sources),
     )
 
 
@@ -232,23 +231,6 @@ def _a2a_thread_hint(params: Dict[str, Any]) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
-
-
-def _a2a_arguments(body: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
-    """The caller's own key/value pairs on an A2A message: its free-form `metadata`.
-
-    A2A has no argument map, so `metadata` plays the part `params.arguments` plays for a tool
-    call. The spec allows it on the message, on the send params and on the request; the most
-    specific holder wins a repeated key. Nothing here is sent to the RTG as it stands:
-    `REVA_CONTEXT_MAP` picks the keys, the same way it does for a tool call.
-    """
-    message = params.get("message")
-    arguments: Dict[str, Any] = {}
-    for holder in (body, params, message if isinstance(message, dict) else {}):
-        metadata = holder.get("metadata")
-        if isinstance(metadata, dict):
-            arguments.update(metadata)
-    return arguments
 
 
 def _plain_prompt(env: Envelope, target: str) -> str:
@@ -360,7 +342,6 @@ def _classify_http(env: Envelope, cfg: Settings) -> Result:
 
     kind_prompt: Optional[str] = None
     thread_hint = ""
-    arguments: Dict[str, Any] = {}
     context_sources: List[Dict[str, Any]] = []
 
     if isinstance(body, dict) and "jsonrpc" in body:
@@ -371,7 +352,6 @@ def _classify_http(env: Envelope, cfg: Settings) -> Result:
         params = params if isinstance(params, dict) else {}
         kind_prompt = _a2a_text(params) or f"invokeAgent {target}"
         thread_hint = _a2a_thread_hint(params)
-        arguments = _a2a_arguments(body, params)
         context_sources = _a2a_context_sources(params)
     elif (env.http_method == "POST" and isinstance(body, dict)
           and _a2a_rest_operation(env.path)):
@@ -379,7 +359,6 @@ def _classify_http(env: Envelope, cfg: Settings) -> Result:
         target = _a2a_rest_target(env.path)
         kind_prompt = _a2a_text(body) or f"invokeAgent {target}"
         thread_hint = _a2a_thread_hint(body)
-        arguments = _a2a_arguments(body, body)
         context_sources = _a2a_context_sources(body)
     else:
         match = RUNTIME_PATH.match(env.path)
@@ -411,6 +390,6 @@ def _classify_http(env: Envelope, cfg: Settings) -> Result:
     return Call(
         kind="agent", action="invokeAgent", resource=resource,
         prompt=clip_utf8(kind_prompt, cfg.prompt_max_bytes), target=target,
-        span_key=request_key, thread_hint=thread_hint, arguments=arguments,
+        span_key=request_key, thread_hint=thread_hint,
         context_sources=context_sources,
     )

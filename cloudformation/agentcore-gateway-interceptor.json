@@ -1,257 +1,1020 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "Reva authorization interceptor for an Amazon Bedrock AgentCore Gateway: the interceptor Lambda function, the RTG token secret (reva/secrets, created with the placeholder value abc: edit it to the real token) and its IAM role. Hop history lives in the RTG. Attach the function to your gateway as REQUEST and RESPONSE (see the stack outputs).",
+  "Description": "Reva authorization interceptor for an Amazon Bedrock AgentCore Gateway: the interceptor Lambda function, the RTG token secret (customer KMS key), its IAM role and policies (names and permissions boundary supplied by you) and, only when CodeSource is GitHub, an S3 bucket plus a one-off fetch of the code from GitHub. Does not create or change the gateway except an optional invoke permission on its service role (which it can also create).",
   "Metadata": {
     "AWS::CloudFormation::Interface": {
       "ParameterGroups": [
         {
-          "Label": { "default": "Interceptor code (a zip in S3, in this region)" },
-          "Parameters": ["CodeS3Bucket", "CodeS3Key"]
+          "Label": {
+            "default": "Interceptor code: how it gets into the function"
+          },
+          "Parameters": [
+            "CodeSource",
+            "GitHubZipUrl",
+            "CodeBucketName"
+          ]
         },
         {
-          "Label": { "default": "Resources this stack creates (change a name only if it clashes)" },
-          "Parameters": ["TokenSecretName", "TokenSecretKey"]
+          "Label": {
+            "default": "Names and permissions boundary (all required)"
+          },
+          "Parameters": [
+            "FunctionName",
+            "ExecutionRoleName",
+            "PolicyNamePrefix",
+            "PermissionsBoundaryArn"
+          ]
         },
         {
-          "Label": { "default": "Reva RTG" },
-          "Parameters": ["RtgBaseUrl", "RtgAuthMode", "PromptKey"]
+          "Label": {
+            "default": "RTG token secret"
+          },
+          "Parameters": [
+            "TokenSecretName",
+            "TokenSecretKey",
+            "TokenSecretKmsKeyArn",
+            "ExistingTokenSecretArn",
+            "ExistingTokenSecretName"
+          ]
         },
         {
-          "Label": { "default": "Identity and policy mapping" },
-          "Parameters": ["UserClaim", "TargetsJson", "ContextMapJson"]
+          "Label": {
+            "default": "Reva RTG"
+          },
+          "Parameters": [
+            "RtgBaseUrl",
+            "RtgAuthMode",
+            "PromptKey"
+          ]
         },
         {
-          "Label": { "default": "Behaviour" },
-          "Parameters": ["FailOpen", "MonitorMode", "DebugLogging"]
+          "Label": {
+            "default": "Identity and policy mapping"
+          },
+          "Parameters": [
+            "UserClaim",
+            "TargetsJson"
+          ]
         },
         {
-          "Label": { "default": "Function" },
-          "Parameters": ["FunctionTimeout", "FunctionMemorySize", "LogRetentionDays"]
+          "Label": {
+            "default": "Behaviour"
+          },
+          "Parameters": [
+            "FailOpen",
+            "MonitorMode",
+            "DebugLogging"
+          ]
         },
         {
-          "Label": { "default": "Gateway (optional)" },
-          "Parameters": ["GatewayServiceRoleName"]
+          "Label": {
+            "default": "Function"
+          },
+          "Parameters": [
+            "FunctionTimeout",
+            "FunctionMemorySize",
+            "LogRetentionDays"
+          ]
+        },
+        {
+          "Label": {
+            "default": "Gateway service role"
+          },
+          "Parameters": [
+            "GatewayServiceRoleName",
+            "CreateGatewayServiceRole"
+          ]
         }
-      ],
-      "ParameterLabels": {
-        "CodeS3Bucket": { "default": "S3 bucket holding the interceptor zip" },
-        "CodeS3Key": { "default": "S3 key of the interceptor zip" },
-        "TokenSecretName": { "default": "Name of the Secrets Manager secret for the RTG token" },
-        "TokenSecretKey": { "default": "Field of the secret that holds the token" },
-        "RtgBaseUrl": { "default": "RTG base URL" },
-        "RtgAuthMode": { "default": "How the RTG token is sent" },
-        "PromptKey": { "default": "Prompt field name in the RTG request" },
-        "UserClaim": { "default": "JWT claim that identifies the user" },
-        "TargetsJson": { "default": "Target aliases (REVA_TARGETS)" },
-        "ContextMapJson": { "default": "Argument to Cedar context attribute map (REVA_CONTEXT_MAP)" },
-        "FailOpen": { "default": "Let calls through when the RTG is unreachable" },
-        "MonitorMode": { "default": "Monitor only: log denials but allow" },
-        "DebugLogging": { "default": "Debug logging (logs prompts)" },
-        "FunctionTimeout": { "default": "Function timeout (seconds)" },
-        "FunctionMemorySize": { "default": "Function memory (MB)" },
-        "LogRetentionDays": { "default": "Log retention (days)" },
-        "GatewayServiceRoleName": { "default": "Name of the gateway's service role" }
-      }
+      ]
     }
   },
   "Parameters": {
-    "CodeS3Bucket": {
+    "CodeSource": {
       "Type": "String",
-      "Description": "S3 bucket, in the same region as this stack, that holds the interceptor zip (handler.py and the interceptor/ folder at the top of the zip). Build it with: zip -r interceptor.zip handler.py interceptor -x \"*__pycache__*\"",
-      "MinLength": 3
+      "Default": "LocalZip",
+      "AllowedValues": [
+        "LocalZip",
+        "GitHub"
+      ],
+      "Description": "LocalZip (default): the stack creates the function with a placeholder and you upload the interceptor zip from your machine afterwards with 'aws lambda update-function-code' (the NextStep output prints the command). GitHub: the stack also creates an S3 bucket and downloads the code from GitHub for you; nothing to upload."
     },
-    "CodeS3Key": {
+    "GitHubZipUrl": {
       "Type": "String",
-      "Description": "S3 key of the interceptor zip. Use a new key for each version you deploy: CloudFormation only updates the function when the key changes.",
-      "Default": "interceptor.zip",
-      "MinLength": 1
+      "Default": "https://codeload.github.com/reva-ai/reva-agentcore-gateway-authorization/zip/main",
+      "AllowedPattern": "^https://(codeload\\.github\\.com|github\\.com)/[A-Za-z0-9._/-]+$",
+      "Description": "Used only when CodeSource is GitHub. Archive of the public repository. The default follows the main branch; pin a version by ending the URL with a commit or tag instead of main, for example .../zip/e18fe0b. The function is rebuilt when the contents change.",
+      "ConstraintDescription": "An https://codeload.github.com/... or https://github.com/... archive URL"
+    },
+    "CodeBucketName": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$",
+      "Description": "Used only when CodeSource is GitHub. Name of the S3 bucket this stack creates for the code. Leave empty for reva-interceptor-code-<account>-<region>.",
+      "ConstraintDescription": "Empty, or a valid lower-case S3 bucket name"
+    },
+    "FunctionName": {
+      "Type": "String",
+      "AllowedPattern": "^[A-Za-z0-9_-]{1,64}$",
+      "Description": "Name of the interceptor Lambda function (required).",
+      "ConstraintDescription": "1 to 64 letters, numbers, - or _"
+    },
+    "ExecutionRoleName": {
+      "Type": "String",
+      "AllowedPattern": "^[A-Za-z0-9_+=,.@-]{1,50}$",
+      "Description": "Name of the interceptor function's execution role, which this stack creates (required). When CodeSource is GitHub, the code-fetch role is named like it with _CODEFETCH added.",
+      "ConstraintDescription": "1 to 50 letters, numbers and + = , . @ - _"
+    },
+    "PolicyNamePrefix": {
+      "Type": "String",
+      "AllowedPattern": "^[A-Za-z0-9_+=,.@-]{1,100}$",
+      "Description": "Prefix of the managed policies this stack creates (required): the policy names are this prefix followed by ACCESS, INVOKE (only with a gateway service role) and CODE (only with CodeSource GitHub).",
+      "ConstraintDescription": "1 to 100 letters, numbers and + = , . @ - _"
+    },
+    "PermissionsBoundaryArn": {
+      "Type": "String",
+      "AllowedPattern": "^arn:[a-z0-9-]+:iam::[0-9]{12}:policy/.+$",
+      "Description": "ARN of the customer-managed permissions boundary policy set on every role this stack creates (required).",
+      "ConstraintDescription": "An IAM policy ARN: arn:aws:iam::<account>:policy/<name>"
     },
     "TokenSecretName": {
       "Type": "String",
-      "Description": "Name of the Secrets Manager secret this stack creates for the Reva RTG token. It is created with the placeholder value abc: edit the value after the stack is created (see the TokenSecretArn output). A secret with this name must not already exist in this region.",
-      "Default": "reva/secrets",
-      "AllowedPattern": "^[a-zA-Z0-9/_+=.@-]{1,512}$",
-      "ConstraintDescription": "1 to 512 characters: letters, numbers and / _ + = . @ -"
+      "Default": "",
+      "AllowedPattern": "^$|^[a-zA-Z0-9/_+=.@-]{1,512}$",
+      "Description": "Name of the secret this stack creates for the Reva RTG token. Required unless an existing secret is given (then leave it empty). It must not already exist. It starts with a generated value that is not a valid Reva token: replace it with the real token before attaching the interceptor.",
+      "ConstraintDescription": "Empty, or 1 to 512 characters: letters, numbers and / _ + = . @ -"
     },
     "TokenSecretKey": {
       "Type": "String",
-      "Description": "The field of the secret's JSON that holds the token. The secret is created as {\"RTG_TOKEN\": \"abc\"}; keep this field name when you edit the value.",
       "Default": "RTG_TOKEN",
-      "MinLength": 1
+      "MinLength": 1,
+      "AllowedPattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+      "Description": "Name of the field inside the secret's JSON that holds the token (the function reads it as REVA_TOKEN_SECRET_KEY). Used for the secret this stack creates and for reading an existing one, whose field must have exactly this name. Keep it when you set the real token."
+    },
+    "TokenSecretKmsKeyArn": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^$|^arn:[a-z0-9-]+:kms:[a-z0-9-]+:[0-9]{12}:key/.+$",
+      "Description": "ARN of the customer-managed KMS key (the key, not an alias). Required when the stack creates the secret: it encrypts it. For an existing secret, give its key if it is customer-managed. Grants kms:Decrypt through Secrets Manager on this key only; the key policy must allow the interceptor role."
+    },
+    "ExistingTokenSecretArn": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^$|^arn:[a-z0-9-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$",
+      "Description": "Optional. Full ARN (with the -XXXXXX suffix) of an existing secret in this account and region. Use this or ExistingTokenSecretName, not both. When either is set, no secret is created or changed. The secret must hold the token under the field named by TokenSecretKey, or be the bare token."
+    },
+    "ExistingTokenSecretName": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^$|^[a-zA-Z0-9/_+=.@-]{1,512}$",
+      "Description": "Optional. Name of an existing secret in this account and region; the function reads it by this name. Use this or ExistingTokenSecretArn, not both. When either is set, no secret is created or changed, and TokenSecretName is ignored. The secret must hold the token under the field named by TokenSecretKey, or be the bare token.",
+      "ConstraintDescription": "Empty, or 1 to 512 characters: letters, numbers and / _ + = . @ -"
     },
     "RtgBaseUrl": {
       "Type": "String",
-      "Description": "Base URL of the Reva RTG. The evaluation path is added by the function.",
       "Default": "https://api.reva.ai",
       "AllowedPattern": "^https?://.+",
+      "Description": "Base URL of the Reva RTG. The evaluation path is added by the function.",
       "ConstraintDescription": "Must start with https:// (or http:// for local testing)"
     },
     "RtgAuthMode": {
       "Type": "String",
-      "Description": "api-token sends the token as X-API-Token: Bearer <token>; bearer sends it as Authorization: Bearer <token>.",
       "Default": "api-token",
-      "AllowedValues": ["api-token", "bearer"]
+      "AllowedValues": [
+        "api-token",
+        "bearer"
+      ],
+      "Description": "api-token sends the token as X-API-Token: Bearer <token>; bearer sends it as Authorization: Bearer <token>."
     },
     "PromptKey": {
       "Type": "String",
-      "Description": "Name of the prompt field in the RTG request (default: content; older stores may use userQuery).",
       "Default": "content",
-      "MinLength": 1
+      "MinLength": 1,
+      "Description": "Name of the prompt field in the RTG request (default: content; older stores may use userQuery)."
     },
     "UserClaim": {
       "Type": "String",
-      "Description": "JWT claim that identifies the user (the principal).",
       "Default": "sub",
-      "MinLength": 1
+      "MinLength": 1,
+      "Description": "JWT claim that identifies the user (the principal)."
     },
     "TargetsJson": {
       "Type": "String",
-      "Description": "JSON object that renames or excludes gateway targets, for example {\"my-tools\": {\"id\": \"my-mcp\"}}. {} for none.",
-      "Default": "{}"
-    },
-    "ContextMapJson": {
-      "Type": "String",
-      "Description": "JSON object that maps a call's argument names to the Cedar context attributes your policies read, for example {\"countries\": \"Acme_req_countries\"}. {} for none.",
-      "Default": "{}"
+      "Default": "{}",
+      "Description": "JSON object that renames or excludes gateway targets, for example {\"my-tools\": {\"id\": \"my-mcp\"}}. {} for none."
     },
     "FailOpen": {
       "Type": "String",
-      "Description": "true lets calls through when the RTG is unreachable. false (recommended) denies them. Policy denials are never let through.",
       "Default": "false",
-      "AllowedValues": ["true", "false"]
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "true lets calls through when the RTG is unreachable. false (recommended) denies them. Policy denials are never let through."
     },
     "MonitorMode": {
       "Type": "String",
-      "Description": "true logs what the RTG would deny but lets the call through. Useful for a first run; nothing is blocked while it is true.",
       "Default": "false",
-      "AllowedValues": ["true", "false"]
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "true logs what the RTG would deny but lets the call through. Useful for a first run; nothing is blocked while it is true."
     },
     "DebugLogging": {
       "Type": "String",
-      "Description": "true logs the event shape and the RTG request, which contains prompts. Development only.",
       "Default": "false",
-      "AllowedValues": ["true", "false"]
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "true logs the event shape and the RTG request, which contains prompts. Development only."
     },
     "FunctionTimeout": {
       "Type": "Number",
-      "Description": "Function timeout in seconds. Keep it well above the 15 second RTG call timeout.",
       "Default": 60,
       "MinValue": 20,
-      "MaxValue": 900
+      "MaxValue": 900,
+      "Description": "Function timeout in seconds. Keep it well above the 15 second RTG call timeout."
     },
     "FunctionMemorySize": {
       "Type": "Number",
-      "Description": "Function memory in MB.",
       "Default": 256,
       "MinValue": 128,
-      "MaxValue": 3008
+      "MaxValue": 3008,
+      "Description": "Function memory in MB."
     },
     "LogRetentionDays": {
       "Type": "Number",
-      "Description": "Days to keep the function's CloudWatch logs.",
       "Default": 30,
-      "AllowedValues": [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+      "AllowedValues": [
+        1,
+        3,
+        5,
+        7,
+        14,
+        30,
+        60,
+        90,
+        120,
+        150,
+        180,
+        365,
+        400,
+        545,
+        731,
+        1096,
+        1827,
+        2192,
+        2557,
+        2922,
+        3288,
+        3653
+      ],
+      "Description": "Days to keep the CloudWatch logs of the functions this stack creates."
     },
     "GatewayServiceRoleName": {
       "Type": "String",
-      "Description": "Optional. Name (not ARN) of your gateway's service role. When set, this stack adds the lambda:InvokeFunction permission on the interceptor to that role. Leave empty to add the permission yourself.",
-      "Default": ""
+      "Default": "",
+      "AllowedPattern": "^$|^[A-Za-z0-9_+=,.@-]{1,64}$",
+      "Description": "Name (not ARN) of the gateway's service role. With CreateGatewayServiceRole false, the role must already exist and the stack attaches a managed policy to it that allows lambda:InvokeFunction on the interceptor (its trust policy is not changed). With CreateGatewayServiceRole true, the stack creates the role with this name. Leave empty to grant the permission yourself.",
+      "ConstraintDescription": "Empty, or a role name of up to 64 letters, numbers and + = , . @ - _"
+    },
+    "CreateGatewayServiceRole": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "false: GatewayServiceRoleName is an existing role and only gets the invoke permission. true: the stack creates the role named GatewayServiceRoleName, with the permissions boundary, a trust policy for the AgentCore Gateway in this account and region, and only the permission to invoke the interceptor. Add whatever permissions your gateway's targets need to it yourself."
     }
   },
   "Conditions": {
+    "UseGitHub": {
+      "Fn::Equals": [
+        {
+          "Ref": "CodeSource"
+        },
+        "GitHub"
+      ]
+    },
+    "NamedCodeBucket": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "CodeBucketName"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "HasExistingArn": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "ExistingTokenSecretArn"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "CreateTokenSecret": {
+      "Fn::And": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "ExistingTokenSecretArn"
+            },
+            ""
+          ]
+        },
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "ExistingTokenSecretName"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "UseCustomerKmsKey": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "TokenSecretKmsKeyArn"
+            },
+            ""
+          ]
+        }
+      ]
+    },
     "HasGatewayServiceRole": {
-      "Fn::Not": [{ "Fn::Equals": [{ "Ref": "GatewayServiceRoleName" }, ""] }]
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "GatewayServiceRoleName"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "CreateGatewayRole": {
+      "Fn::And": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "CreateGatewayServiceRole"
+            },
+            "true"
+          ]
+        },
+        {
+          "Fn::Not": [
+            {
+              "Fn::Equals": [
+                {
+                  "Ref": "GatewayServiceRoleName"
+                },
+                ""
+              ]
+            }
+          ]
+        }
+      ]
     }
   },
   "Resources": {
-    "TokenSecret": {
-      "Type": "AWS::SecretsManager::Secret",
+    "CodeBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Condition": "UseGitHub",
+      "DeletionPolicy": "Delete",
       "Properties": {
-        "Name": { "Ref": "TokenSecretName" },
-        "Description": "Reva RTG token for the AgentCore Gateway interceptor. Created with the placeholder value abc: edit the value to the real token (Secrets Manager, Retrieve secret value, Edit).",
-        "SecretString": { "Fn::Sub": "{\"${TokenSecretKey}\": \"abc\"}" }
+        "BucketName": {
+          "Fn::If": [
+            "NamedCodeBucket",
+            {
+              "Ref": "CodeBucketName"
+            },
+            {
+              "Fn::Sub": "reva-interceptor-code-${AWS::AccountId}-${AWS::Region}"
+            }
+          ]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        },
+        "OwnershipControls": {
+          "Rules": [
+            {
+              "ObjectOwnership": "BucketOwnerEnforced"
+            }
+          ]
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Application",
+            "Value": "reva-agentcore"
+          },
+          {
+            "Key": "Name",
+            "Value": "reva-interceptor-code"
+          }
+        ]
       }
     },
-    "InterceptorLogGroup": {
+    "CodeBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Condition": "UseGitHub",
+      "Properties": {
+        "Bucket": {
+          "Ref": "CodeBucket"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "DenyInsecureTransport",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {
+                  "Fn::GetAtt": [
+                    "CodeBucket",
+                    "Arn"
+                  ]
+                },
+                {
+                  "Fn::Sub": "${CodeBucket.Arn}/*"
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "CodeFetchLogGroup": {
       "Type": "AWS::Logs::LogGroup",
+      "Condition": "UseGitHub",
       "Properties": {
-        "RetentionInDays": { "Ref": "LogRetentionDays" }
+        "RetentionInDays": {
+          "Ref": "LogRetentionDays"
+        },
+        "Tags": [
+          {
+            "Key": "Application",
+            "Value": "reva-agentcore"
+          },
+          {
+            "Key": "Name",
+            "Value": "reva-interceptor-code-fetch"
+          }
+        ]
       }
     },
-    "InterceptorExecutionRole": {
+    "CodeFetchRole": {
       "Type": "AWS::IAM::Role",
+      "Condition": "UseGitHub",
       "Properties": {
-        "Description": "Execution role of the Reva AgentCore Gateway interceptor: CloudWatch logs and the RTG token secret.",
+        "RoleName": {
+          "Fn::Sub": "${ExecutionRoleName}_CODEFETCH"
+        },
+        "Description": "Used once per deployment by the code-fetch function: writes the interceptor zip into the code bucket.",
         "AssumeRolePolicyDocument": {
           "Version": "2012-10-17",
           "Statement": [
             {
               "Effect": "Allow",
-              "Principal": { "Service": "lambda.amazonaws.com" },
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
               "Action": "sts:AssumeRole"
             }
           ]
         },
-        "ManagedPolicyArns": [
-          { "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole" }
-        ],
-        "Policies": [
+        "PermissionsBoundary": {
+          "Ref": "PermissionsBoundaryArn"
+        },
+        "Tags": [
           {
-            "PolicyName": "InterceptorAccess",
-            "PolicyDocument": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Sid": "RtgToken",
-                  "Effect": "Allow",
-                  "Action": "secretsmanager:GetSecretValue",
-                  "Resource": { "Ref": "TokenSecret" }
-                }
-              ]
+            "Key": "Application",
+            "Value": "reva-agentcore"
+          },
+          {
+            "Key": "Name",
+            "Value": {
+              "Fn::Sub": "${ExecutionRoleName}_CODEFETCH"
             }
           }
         ]
       }
     },
+    "CodeFetchPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Condition": "UseGitHub",
+      "Properties": {
+        "ManagedPolicyName": {
+          "Fn::Sub": "${PolicyNamePrefix}CODE"
+        },
+        "Description": "Code-fetch function: write and delete objects in the interceptor code bucket and write its own logs.",
+        "Roles": [
+          {
+            "Ref": "CodeFetchRole"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "WriteCodeBucketObjects",
+              "Effect": "Allow",
+              "Action": [
+                "s3:PutObject",
+                "s3:DeleteObject"
+              ],
+              "Resource": {
+                "Fn::Sub": "${CodeBucket.Arn}/*"
+              }
+            },
+            {
+              "Sid": "WriteOwnLogs",
+              "Effect": "Allow",
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Resource": {
+                "Fn::GetAtt": [
+                  "CodeFetchLogGroup",
+                  "Arn"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    "CodeFetchFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Condition": "UseGitHub",
+      "Properties": {
+        "FunctionName": {
+          "Fn::Sub": "${FunctionName}-CODEFETCH"
+        },
+        "Description": "Downloads the interceptor code from GitHub into the code bucket when the stack is created or updated.",
+        "Runtime": "python3.12",
+        "Handler": "index.handler",
+        "Timeout": 120,
+        "MemorySize": 256,
+        "Role": {
+          "Fn::GetAtt": [
+            "CodeFetchRole",
+            "Arn"
+          ]
+        },
+        "LoggingConfig": {
+          "LogGroup": {
+            "Ref": "CodeFetchLogGroup"
+          }
+        },
+        "Code": {
+          "ZipFile": "import hashlib, io, json, urllib.request, zipfile\nimport boto3\n\n\ndef send(event, context, status, data, pid):\n    body = json.dumps({\"Status\": status, \"Reason\": data.get(\"Reason\", \"see log stream \" + context.log_stream_name),\n                       \"PhysicalResourceId\": pid, \"StackId\": event[\"StackId\"], \"RequestId\": event[\"RequestId\"],\n                       \"LogicalResourceId\": event[\"LogicalResourceId\"], \"Data\": data}).encode()\n    req = urllib.request.Request(event[\"ResponseURL\"], data=body, method=\"PUT\", headers={\"Content-Type\": \"\"})\n    urllib.request.urlopen(req, timeout=30)\n\n\ndef handler(event, context):\n    p = event[\"ResourceProperties\"]\n    rid = event.get(\"PhysicalResourceId\") or \"pending\"\n    delete = event[\"RequestType\"] == \"Delete\"\n    try:\n        s3 = boto3.client(\"s3\")\n        if delete:\n            if rid != \"pending\":\n                s3.delete_object(Bucket=p[\"Bucket\"], Key=rid)\n            return send(event, context, \"SUCCESS\", {}, rid)\n        req = urllib.request.Request(p[\"Url\"], headers={\"User-Agent\": \"reva-interceptor-stack\"})\n        with urllib.request.urlopen(req, timeout=60) as r:\n            raw = r.read(20000000)\n        src = zipfile.ZipFile(io.BytesIO(raw))\n        files = {}\n        for name in src.namelist():\n            rel = name.split(\"/\", 1)[1] if \"/\" in name else \"\"\n            ok = rel == \"handler.py\" or (rel.startswith(\"interceptor/\") and rel.endswith(\".py\"))\n            if ok and \"..\" not in rel and \"__pycache__\" not in rel:\n                files[rel] = src.read(name)\n        if \"handler.py\" not in files or \"interceptor/__init__.py\" not in files:\n            raise ValueError(\"handler.py and interceptor/ not found at the top of the download\")\n        digest = hashlib.sha256()\n        out = io.BytesIO()\n        with zipfile.ZipFile(out, \"w\", zipfile.ZIP_DEFLATED) as z:\n            for rel in sorted(files):\n                digest.update(rel.encode() + b\"\\0\" + files[rel])\n                info = zipfile.ZipInfo(rel, (2024, 1, 1, 0, 0, 0))\n                info.external_attr = 0o644 << 16\n                info.compress_type = zipfile.ZIP_DEFLATED\n                z.writestr(info, files[rel])\n        key = \"interceptor-%s.zip\" % digest.hexdigest()[:12]\n        s3.put_object(Bucket=p[\"Bucket\"], Key=key, Body=out.getvalue())\n        send(event, context, \"SUCCESS\", {\"Key\": key}, key)\n    except Exception as e:\n        send(event, context, \"SUCCESS\" if delete else \"FAILED\", {\"Reason\": str(e)[:200]}, rid)\n"
+        },
+        "Tags": [
+          {
+            "Key": "Application",
+            "Value": "reva-agentcore"
+          },
+          {
+            "Key": "Name",
+            "Value": "reva-interceptor-code-fetch"
+          }
+        ]
+      }
+    },
+    "CodeFetch": {
+      "Type": "Custom::RevaInterceptorCode",
+      "Condition": "UseGitHub",
+      "DependsOn": [
+        "CodeFetchPolicy",
+        "CodeBucketPolicy"
+      ],
+      "Properties": {
+        "ServiceToken": {
+          "Fn::GetAtt": [
+            "CodeFetchFunction",
+            "Arn"
+          ]
+        },
+        "ServiceTimeout": 300,
+        "Url": {
+          "Ref": "GitHubZipUrl"
+        },
+        "Bucket": {
+          "Ref": "CodeBucket"
+        }
+      }
+    },
+    "TokenSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "Condition": "CreateTokenSecret",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "Name": {
+          "Ref": "TokenSecretName"
+        },
+        "Description": "Reva RTG token for the AgentCore Gateway interceptor. The generated starting value is not a valid Reva credential: replace it before attaching the interceptor.",
+        "GenerateSecretString": {
+          "SecretStringTemplate": "{}",
+          "GenerateStringKey": {
+            "Ref": "TokenSecretKey"
+          },
+          "PasswordLength": 40,
+          "ExcludePunctuation": true
+        },
+        "KmsKeyId": {
+          "Fn::If": [
+            "UseCustomerKmsKey",
+            {
+              "Ref": "TokenSecretKmsKeyArn"
+            },
+            {
+              "Ref": "AWS::NoValue"
+            }
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Application",
+            "Value": "reva-agentcore"
+          },
+          {
+            "Key": "Name",
+            "Value": "reva-interceptor-rtg-token"
+          }
+        ]
+      }
+    },
+    "InterceptorLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "RetentionInDays": {
+          "Ref": "LogRetentionDays"
+        },
+        "Tags": [
+          {
+            "Key": "Application",
+            "Value": "reva-agentcore"
+          },
+          {
+            "Key": "Name",
+            "Value": "reva-interceptor"
+          }
+        ]
+      }
+    },
+    "InterceptorExecutionRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Ref": "ExecutionRoleName"
+        },
+        "Description": "Execution role of the Reva AgentCore Gateway interceptor: its own logs and the RTG token secret.",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "PermissionsBoundary": {
+          "Ref": "PermissionsBoundaryArn"
+        },
+        "Tags": [
+          {
+            "Key": "Application",
+            "Value": "reva-agentcore"
+          },
+          {
+            "Key": "Name",
+            "Value": {
+              "Ref": "ExecutionRoleName"
+            }
+          }
+        ]
+      }
+    },
+    "InterceptorAccessPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "ManagedPolicyName": {
+          "Fn::Sub": "${PolicyNamePrefix}ACCESS"
+        },
+        "Description": "Interceptor function: write its own logs, read the RTG token secret, and decrypt it with the customer KMS key through Secrets Manager only.",
+        "Roles": [
+          {
+            "Ref": "InterceptorExecutionRole"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "WriteOwnLogs",
+              "Effect": "Allow",
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Resource": {
+                "Fn::GetAtt": [
+                  "InterceptorLogGroup",
+                  "Arn"
+                ]
+              }
+            },
+            {
+              "Sid": "ReadOnlyRtgTokenSecret",
+              "Effect": "Allow",
+              "Action": "secretsmanager:GetSecretValue",
+              "Resource": {
+                "Fn::If": [
+                  "CreateTokenSecret",
+                  {
+                    "Ref": "TokenSecret"
+                  },
+                  {
+                    "Fn::If": [
+                      "HasExistingArn",
+                      {
+                        "Ref": "ExistingTokenSecretArn"
+                      },
+                      {
+                        "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ExistingTokenSecretName}-??????"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "Fn::If": [
+                "UseCustomerKmsKey",
+                {
+                  "Sid": "DecryptOnlyTokenSecretViaSecretsManager",
+                  "Effect": "Allow",
+                  "Action": "kms:Decrypt",
+                  "Resource": {
+                    "Ref": "TokenSecretKmsKeyArn"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "kms:ViaService": {
+                        "Fn::Sub": "secretsmanager.${AWS::Region}.${AWS::URLSuffix}"
+                      }
+                    },
+                    "StringLike": {
+                      "kms:EncryptionContext:SecretARN": {
+                        "Fn::If": [
+                          "CreateTokenSecret",
+                          {
+                            "Ref": "TokenSecret"
+                          },
+                          {
+                            "Fn::If": [
+                              "HasExistingArn",
+                              {
+                                "Ref": "ExistingTokenSecretArn"
+                              },
+                              {
+                                "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ExistingTokenSecretName}-??????"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "Ref": "AWS::NoValue"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
     "InterceptorFunction": {
       "Type": "AWS::Lambda::Function",
+      "DependsOn": [
+        "InterceptorAccessPolicy"
+      ],
       "Properties": {
+        "FunctionName": {
+          "Ref": "FunctionName"
+        },
         "Description": "Asks the Reva RTG whether each AgentCore Gateway request is allowed before it is forwarded. Hop history is owned by the RTG.",
         "Runtime": "python3.12",
         "Handler": "handler.lambda_handler",
         "Code": {
-          "S3Bucket": { "Ref": "CodeS3Bucket" },
-          "S3Key": { "Ref": "CodeS3Key" }
+          "Fn::If": [
+            "UseGitHub",
+            {
+              "S3Bucket": {
+                "Ref": "CodeBucket"
+              },
+              "S3Key": {
+                "Fn::GetAtt": [
+                  "CodeFetch",
+                  "Key"
+                ]
+              }
+            },
+            {
+              "ZipFile": "def lambda_handler(event, context):\n    raise RuntimeError('Interceptor code not uploaded yet: see the NextStep stack output')\n"
+            }
+          ]
         },
-        "Role": { "Fn::GetAtt": ["InterceptorExecutionRole", "Arn"] },
-        "Timeout": { "Ref": "FunctionTimeout" },
-        "MemorySize": { "Ref": "FunctionMemorySize" },
+        "Role": {
+          "Fn::GetAtt": [
+            "InterceptorExecutionRole",
+            "Arn"
+          ]
+        },
+        "Timeout": {
+          "Ref": "FunctionTimeout"
+        },
+        "MemorySize": {
+          "Ref": "FunctionMemorySize"
+        },
         "LoggingConfig": {
-          "LogGroup": { "Ref": "InterceptorLogGroup" }
+          "LogGroup": {
+            "Ref": "InterceptorLogGroup"
+          }
         },
         "Environment": {
           "Variables": {
-            "REVA_BASE_URL": { "Ref": "RtgBaseUrl" },
-            "REVA_AUTH_MODE": { "Ref": "RtgAuthMode" },
-            "REVA_PROMPT_KEY": { "Ref": "PromptKey" },
-            "REVA_TOKEN_SECRET": { "Ref": "TokenSecret" },
-            "REVA_TOKEN_SECRET_KEY": { "Ref": "TokenSecretKey" },
-            "REVA_USER_CLAIM": { "Ref": "UserClaim" },
-            "REVA_TARGETS": { "Ref": "TargetsJson" },
-            "REVA_CONTEXT_MAP": { "Ref": "ContextMapJson" },
-            "REVA_FAIL_OPEN": { "Ref": "FailOpen" },
-            "REVA_MONITOR_MODE": { "Ref": "MonitorMode" },
-            "REVA_DEBUG": { "Ref": "DebugLogging" }
+            "REVA_BASE_URL": {
+              "Ref": "RtgBaseUrl"
+            },
+            "REVA_AUTH_MODE": {
+              "Ref": "RtgAuthMode"
+            },
+            "REVA_PROMPT_KEY": {
+              "Ref": "PromptKey"
+            },
+            "REVA_TOKEN_SECRET": {
+              "Fn::If": [
+                "CreateTokenSecret",
+                {
+                  "Ref": "TokenSecret"
+                },
+                {
+                  "Fn::If": [
+                    "HasExistingArn",
+                    {
+                      "Ref": "ExistingTokenSecretArn"
+                    },
+                    {
+                      "Ref": "ExistingTokenSecretName"
+                    }
+                  ]
+                }
+              ]
+            },
+            "REVA_TOKEN_SECRET_KEY": {
+              "Ref": "TokenSecretKey"
+            },
+            "REVA_USER_CLAIM": {
+              "Ref": "UserClaim"
+            },
+            "REVA_TARGETS": {
+              "Ref": "TargetsJson"
+            },
+            "REVA_FAIL_OPEN": {
+              "Ref": "FailOpen"
+            },
+            "REVA_MONITOR_MODE": {
+              "Ref": "MonitorMode"
+            },
+            "REVA_DEBUG": {
+              "Ref": "DebugLogging"
+            }
           }
-        }
+        },
+        "Tags": [
+          {
+            "Key": "Application",
+            "Value": "reva-agentcore"
+          },
+          {
+            "Key": "Name",
+            "Value": "reva-interceptor"
+          }
+        ]
+      }
+    },
+    "GatewayServiceRole": {
+      "Type": "AWS::IAM::Role",
+      "Condition": "CreateGatewayRole",
+      "Properties": {
+        "RoleName": {
+          "Ref": "GatewayServiceRoleName"
+        },
+        "Description": "Service role of the AgentCore Gateway, created by this stack. It holds only the permission to invoke the Reva interceptor: add the permissions your gateway's targets need.",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "GatewayAssumeRolePolicy",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "bedrock-agentcore.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnLike": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "PermissionsBoundary": {
+          "Ref": "PermissionsBoundaryArn"
+        },
+        "Tags": [
+          {
+            "Key": "Application",
+            "Value": "reva-agentcore"
+          },
+          {
+            "Key": "Name",
+            "Value": "gateway-service-role"
+          }
+        ]
       }
     },
     "GatewayInvokePolicy": {
-      "Type": "AWS::IAM::Policy",
+      "Type": "AWS::IAM::ManagedPolicy",
       "Condition": "HasGatewayServiceRole",
       "Properties": {
-        "PolicyName": { "Fn::Sub": "${AWS::StackName}-invoke-interceptor" },
-        "Roles": [{ "Ref": "GatewayServiceRoleName" }],
+        "ManagedPolicyName": {
+          "Fn::Sub": "${PolicyNamePrefix}INVOKE"
+        },
+        "Description": "Lets the AgentCore Gateway service role invoke the Reva interceptor function, and nothing else.",
+        "Roles": [
+          {
+            "Fn::If": [
+              "CreateGatewayRole",
+              {
+                "Ref": "GatewayServiceRole"
+              },
+              {
+                "Ref": "GatewayServiceRoleName"
+              }
+            ]
+          }
+        ],
         "PolicyDocument": {
           "Version": "2012-10-17",
           "Statement": [
@@ -259,7 +1022,12 @@
               "Sid": "InvokeInterceptor",
               "Effect": "Allow",
               "Action": "lambda:InvokeFunction",
-              "Resource": { "Fn::GetAtt": ["InterceptorFunction", "Arn"] }
+              "Resource": {
+                "Fn::GetAtt": [
+                  "InterceptorFunction",
+                  "Arn"
+                ]
+              }
             }
           ]
         }
@@ -267,9 +1035,34 @@
     }
   },
   "Outputs": {
+    "NextStep": {
+      "Description": "What to do now.",
+      "Value": {
+        "Fn::If": [
+          "UseGitHub",
+          {
+            "Fn::Sub": "Code fetched from GitHub into s3://${CodeBucket}/${CodeFetch.Key} and deployed. Next: set the real RTG token (TokenSecretArn), then attach the interceptor to the gateway (InterceptorConfiguration)."
+          },
+          {
+            "Fn::Sub": "Upload the code: aws lambda update-function-code --function-name ${InterceptorFunction} --zip-file fileb://interceptor.zip --region ${AWS::Region}. Then set the real RTG token (TokenSecretArn) and attach the interceptor to the gateway (InterceptorConfiguration)."
+          }
+        ]
+      }
+    },
+    "InterceptorFunctionName": {
+      "Description": "Name of the interceptor function (use it with aws lambda update-function-code).",
+      "Value": {
+        "Ref": "InterceptorFunction"
+      }
+    },
     "InterceptorFunctionArn": {
-      "Description": "ARN of the interceptor function. Attach it to your gateway as a REQUEST interceptor.",
-      "Value": { "Fn::GetAtt": ["InterceptorFunction", "Arn"] }
+      "Description": "ARN of the interceptor function. Attach it to your gateway as a REQUEST and RESPONSE interceptor.",
+      "Value": {
+        "Fn::GetAtt": [
+          "InterceptorFunction",
+          "Arn"
+        ]
+      }
     },
     "InterceptorConfiguration": {
       "Description": "Save as interceptors.json and pass it to the gateway: aws bedrock-agentcore-control update-gateway --gateway-identifier <id> --interceptor-configurations file://interceptors.json (plus the gateway's other required parameters).",
@@ -278,26 +1071,201 @@
       }
     },
     "TokenSecretArn": {
-      "Description": "The secret created for the RTG token. It holds the placeholder value abc: set the real token before use (Secrets Manager, open the secret, Retrieve secret value, Edit; keep the field name RTG_TOKEN). The function picks up a new value within 5 minutes.",
-      "Value": { "Ref": "TokenSecret" }
+      "Description": "The secret holding the RTG token (its ARN, or the name you gave in ExistingTokenSecretName). A secret this stack creates starts with a generated value: set the real token (keep the field name from TokenSecretKey). The function picks up a new value within 5 minutes.",
+      "Value": {
+        "Fn::If": [
+          "CreateTokenSecret",
+          {
+            "Ref": "TokenSecret"
+          },
+          {
+            "Fn::If": [
+              "HasExistingArn",
+              {
+                "Ref": "ExistingTokenSecretArn"
+              },
+              {
+                "Ref": "ExistingTokenSecretName"
+              }
+            ]
+          }
+        ]
+      }
     },
     "ExecutionRoleArn": {
       "Description": "Execution role of the interceptor function.",
-      "Value": { "Fn::GetAtt": ["InterceptorExecutionRole", "Arn"] }
+      "Value": {
+        "Fn::GetAtt": [
+          "InterceptorExecutionRole",
+          "Arn"
+        ]
+      }
     },
     "LogGroupName": {
       "Description": "CloudWatch log group of the interceptor function. Each evaluated call logs one decision line.",
-      "Value": { "Ref": "InterceptorLogGroup" }
+      "Value": {
+        "Ref": "InterceptorLogGroup"
+      }
     },
     "GatewayInvokePermission": {
       "Description": "Whether this stack gave your gateway's service role permission to invoke the interceptor.",
       "Value": {
         "Fn::If": [
-          "HasGatewayServiceRole",
-          "Added by this stack",
-          "Not added: allow lambda:InvokeFunction on the interceptor for your gateway's service role, or set GatewayServiceRoleName"
+          "CreateGatewayRole",
+          "The stack created the gateway service role and gave it this permission. Add your targets' permissions to it.",
+          {
+            "Fn::If": [
+              "HasGatewayServiceRole",
+              "Added by this stack to the existing role",
+              "Not added: allow lambda:InvokeFunction on the interceptor for your gateway's service role, or set GatewayServiceRoleName"
+            ]
+          }
         ]
       }
+    },
+    "GatewayServiceRoleArn": {
+      "Condition": "CreateGatewayRole",
+      "Description": "The gateway service role this stack created. Use it as the role when you create the gateway.",
+      "Value": {
+        "Fn::GetAtt": [
+          "GatewayServiceRole",
+          "Arn"
+        ]
+      }
+    }
+  },
+  "Rules": {
+    "GatewayRoleNeedsAName": {
+      "RuleCondition": {
+        "Fn::Equals": [
+          {
+            "Ref": "CreateGatewayServiceRole"
+          },
+          "true"
+        ]
+      },
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Not": [
+              {
+                "Fn::Equals": [
+                  {
+                    "Ref": "GatewayServiceRoleName"
+                  },
+                  ""
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "Set GatewayServiceRoleName to the name the new gateway service role should have."
+        }
+      ]
+    },
+    "OneExistingSecretOnly": {
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Or": [
+              {
+                "Fn::Equals": [
+                  {
+                    "Ref": "ExistingTokenSecretArn"
+                  },
+                  ""
+                ]
+              },
+              {
+                "Fn::Equals": [
+                  {
+                    "Ref": "ExistingTokenSecretName"
+                  },
+                  ""
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "Set ExistingTokenSecretArn or ExistingTokenSecretName, not both."
+        }
+      ]
+    },
+    "SecretNameRequired": {
+      "RuleCondition": {
+        "Fn::And": [
+          {
+            "Fn::Equals": [
+              {
+                "Ref": "ExistingTokenSecretArn"
+              },
+              ""
+            ]
+          },
+          {
+            "Fn::Equals": [
+              {
+                "Ref": "ExistingTokenSecretName"
+              },
+              ""
+            ]
+          }
+        ]
+      },
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Not": [
+              {
+                "Fn::Equals": [
+                  {
+                    "Ref": "TokenSecretName"
+                  },
+                  ""
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "Set TokenSecretName (the secret to create), or give an existing secret with ExistingTokenSecretArn or ExistingTokenSecretName."
+        }
+      ]
+    },
+    "CustomerKmsKeyRequired": {
+      "RuleCondition": {
+        "Fn::And": [
+          {
+            "Fn::Equals": [
+              {
+                "Ref": "ExistingTokenSecretArn"
+              },
+              ""
+            ]
+          },
+          {
+            "Fn::Equals": [
+              {
+                "Ref": "ExistingTokenSecretName"
+              },
+              ""
+            ]
+          }
+        ]
+      },
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Not": [
+              {
+                "Fn::Equals": [
+                  {
+                    "Ref": "TokenSecretKmsKeyArn"
+                  },
+                  ""
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "Set TokenSecretKmsKeyArn (the customer-managed KMS key) when the stack creates the token secret."
+        }
+      ]
     }
   }
 }

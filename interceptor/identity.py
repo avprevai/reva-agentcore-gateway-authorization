@@ -3,7 +3,9 @@
 The gateway has already validated the bearer JWT, so its payload is decoded
 without re-verifying the signature. Nothing here ever logs a token.
 
-principal  the human (or the client, for a machine token): one claim, default `sub`.
+principal  the human (or the client, for a machine token): one claim, default `sub`
+           (``REVA_USER_CLAIM``), read from ``REVA_USER_JWT_HEADER`` (default
+           ``Authorization``).
 Agent subject on nested hops is derived by the RTG from Txn-Token,
 not from a body field or X-Reva-Agent-Id header.
 """
@@ -12,7 +14,7 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from .config import Settings
 
@@ -20,8 +22,20 @@ MAX_TOKEN_CHARS = 16 * 1024
 MAX_ID_CHARS = 256
 
 
-def bearer_token(headers: Mapping[str, str]) -> str:
-    value = headers.get("authorization", "")
+def bearer_token(headers: Mapping[str, str],
+                 header_or_cfg: Union[str, Settings, None] = None) -> str:
+    """The user JWT from the configured header (REVA_USER_JWT_HEADER, default Authorization).
+
+    Only ``Bearer <token>`` is accepted, whatever the header is called; the scheme is matched
+    without regard to case, and the header name too. Anything else reads as no token.
+    """
+    if isinstance(header_or_cfg, Settings):
+        name = header_or_cfg.user_jwt_header or "Authorization"
+    elif isinstance(header_or_cfg, str) and header_or_cfg.strip():
+        name = header_or_cfg
+    else:
+        name = "Authorization"
+    value = (headers.get(name.strip().lower()) or "").strip()
     if value[:7].lower() != "bearer ":
         return ""
     return value[7:].strip()
@@ -76,7 +90,7 @@ def claim_list(claims: Mapping[str, Any], path: str) -> List[str]:
 def resolve_principal(headers: Mapping[str, str], cfg: Settings
                       ) -> Tuple[Optional[str], List[str], str]:
     """(principal id, groups, error code). The code is "" on success."""
-    token = bearer_token(headers)
+    token = bearer_token(headers, cfg)
     if not token:
         return None, [], "missing_authorization"
     claims = jwt_claims(token)

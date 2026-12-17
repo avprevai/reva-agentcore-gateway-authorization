@@ -21,14 +21,6 @@ EXAMPLE_ENV = {
     "REVA_AUTH_MODE": "bearer",
     "REVA_PROMPT_KEY": "content",
     "REVA_TARGETS": '{"acme-tools": {"id": "acme-mcp"}}',
-    "REVA_CONTEXT_MAP": json.dumps({
-        "countries": "Acme_req_countries",
-        "tax_years": "Acme_req_tax_years",
-        "clients": "Acme_req_clients",
-        "service_lines": "Acme_req_service_lines",
-        "ent_countries": "Acme_ent_countries",
-        "ent_clients": "Acme_ent_clients",
-        "ent_clearance": "Acme_ent_clearance"}),
 }
 
 
@@ -99,10 +91,10 @@ class ExampleQuestion(unittest.TestCase):
             context = third["context"]
             self.assertNotIn("hops", context)
             self.assertNotIn("conversation", context)
-            self.assertEqual(context["Acme_req_countries"], ["ES", "PT"])
-            self.assertEqual(context["Acme_ent_clearance"], "elevated")
-            self.assertNotIn("Acme_req_tax_years", context)
-            self.assertNotIn("Acme_req_service_lines", context)
+            self.assertEqual(context["countries"], ["ES", "PT"])      # under the call's own names
+            self.assertEqual(context["ent_clearance"], "elevated")
+            self.assertNotIn("tax_years", context)                    # empty values are left out
+            self.assertNotIn("service_lines", context)
 
             self.assertEqual(len(h.server.requests), 3)
             for index in range(3):

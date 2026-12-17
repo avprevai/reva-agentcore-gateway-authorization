@@ -22,7 +22,17 @@ class Jwt(unittest.TestCase):
     def test_bearer_token_is_case_insensitive_on_the_scheme(self):
         self.assertEqual(bearer_token({"authorization": "bearer abc"}), "abc")
         self.assertEqual(bearer_token({"authorization": "Basic abc"}), "")
+        self.assertEqual(bearer_token({"authorization": "BEARER abc"}), "abc")
         self.assertEqual(bearer_token({}), "")
+
+    def test_bearer_token_reads_the_configured_header_and_still_needs_bearer(self):
+        raw = make_jwt({"sub": "u1"})
+        self.assertEqual(bearer_token({"x-user-token": f"Bearer {raw}"}, "X-User-Token"), raw)
+        self.assertEqual(bearer_token({"x-user-token": f"bearer {raw}"}, "x-USER-token"), raw)
+        self.assertEqual(bearer_token({"x-user-token": raw}, "X-User-Token"), "")
+        cfg = settings(REVA_USER_JWT_HEADER="X-User-Token")
+        self.assertEqual(bearer_token({"x-user-token": f"Bearer {raw}"}, cfg), raw)
+        self.assertEqual(bearer_token({"authorization": f"Bearer {raw}"}, cfg), "")
 
     def test_claim_lookup_literal_key_then_dotted_path(self):
         claims = {"cognito:username": "alice", "act": {"sub": "agent-7"}, "n": 42,
@@ -52,6 +62,18 @@ class Principal(unittest.TestCase):
         cfg = settings(REVA_USER_CLAIM="email")
         headers = {"authorization": bearer({"sub": "u1", "email": "a@b.c"})}
         self.assertEqual(resolve_principal(headers, cfg)[0], "a@b.c")
+
+    def test_custom_jwt_header_and_claim(self):
+        cfg = settings(REVA_USER_JWT_HEADER="X-User-Token",
+                       REVA_USER_CLAIM="preferred_username")
+        headers = {
+            "authorization": bearer({"preferred_username": "from-auth"}),
+            "x-user-token": "Bearer " + make_jwt({"preferred_username": "bob", "sub": "ignored"}),
+        }
+        self.assertEqual(resolve_principal(headers, cfg), ("bob", [], ""))
+        self.assertEqual(
+            resolve_principal({"authorization": bearer({"preferred_username": "x"})}, cfg)[2],
+            "missing_authorization")
 
     def test_failures_are_coded_and_there_is_no_fallback_claim(self):
         cfg = settings()

@@ -159,13 +159,6 @@ class Limits(unittest.TestCase):
                                             "password (name looks like a credential)"])
         self.assertNotIn("hunter2", " ".join(left_out))
 
-    def test_a_pinned_pair_replaces_a_body_pair_and_is_first_in_line(self):
-        many = {f"k{i:02d}": "v" * 20 for i in range(1, 41)}
-        context, _ = build_context([many, {"Org_x": "from the body"}],
-                                   pinned={"Org_x": "pinned", "zzz": "late but pinned"})
-        self.assertEqual((context["Org_x"], context["zzz"]), ("pinned", "late but pinned"))
-        self.assertEqual(context["k01"], "v" * 20)
-
     def test_numbers_and_lists(self):
         context, left_out = build_context([{
             "whole": 3.0, "zero": 0, "neg": -7, "inf": float("inf"), "nan": float("nan"),
