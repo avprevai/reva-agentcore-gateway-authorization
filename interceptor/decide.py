@@ -42,7 +42,7 @@ PRINCIPAL_REASONS = {
     "missing_authorization": "no bearer token and no Txn-Token: attach "
                              "the interceptor with passRequestHeaders=true and "
                              "send the user's JWT (and txn token on nested hops)",
-    "invalid_authorization": "the Authorization bearer token is not a decodable JWT",
+    "invalid_authorization": "the user JWT (REVA_USER_JWT_HEADER) is not a decodable JWT",
     "principal_unresolved": "the configured user claim is missing from the token",
 }
 
@@ -70,11 +70,12 @@ def _local_deny(env: Envelope, cfg: Settings, code: str, reason: str) -> Dict[st
     return respond.deny(env, cfg.deny_message, code, cfg.deny_status)
 
 
-def _seed(env: Envelope) -> str:
+def _seed(env: Envelope, cfg: Settings) -> str:
     """What a minted trace id is derived from: the same call always gives the same id."""
     body = sha256_hex(env.body_bytes) if env.transport == "http" else sha256_hex(
         canonical_json(env.body))
-    return "|".join((env.request_id, env.path, body, env.headers.get("authorization", "")))
+    jwt_hdr = (cfg.user_jwt_header or "Authorization").lower()
+    return "|".join((env.request_id, env.path, body, env.headers.get(jwt_hdr, "")))
 
 
 def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
@@ -110,7 +111,7 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
         return _local_deny(env, cfg, "token_unavailable", str(exc))
 
     # ── which prompt ────────────────────────────────────────────────────────
-    trace_id, trace_source = resolve_trace(env.headers, cfg, _seed(env))
+    trace_id, trace_source = resolve_trace(env.headers, cfg, _seed(env, cfg))
     if trace_id is None:
         return _local_deny(env, cfg, "traceparent_missing",
                            "no traceparent and REVA_ON_MISSING_TRACEPARENT=deny")
@@ -134,7 +135,7 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
     if code == "missing_authorization" and txn_token:
         principal, groups, code = "", [], ""
         _log(event="warn", code="nested_txn_no_jwt",
-             reason="no Authorization on nested hop; evaluating from Txn-Token only")
+             reason="no user JWT on nested hop; evaluating from Txn-Token only")
     if code:
         return _local_deny(env, cfg, code, PRINCIPAL_REASONS[code])
     # The thread is recorded on the first call of a turn only. A later hop carries the prior
@@ -154,7 +155,7 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
     # a later hop, which carries the prior transaction token, is the agent.
     role = (call.role or "agent") if txn_token else "user"
     subject_source = "transaction_token" if txn_token else "user"
-    user_bearer = bearer_token(env.headers)
+    user_bearer = bearer_token(env.headers, cfg)
 
     # ── ask the RTG (rtg/a2a token-evaluation body) ─────────────────────────
     pairs, left_out = context_for(cfg, call)

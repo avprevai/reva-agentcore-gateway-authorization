@@ -140,6 +140,19 @@ class Evaluation(unittest.TestCase):
                 authorization=False, Authorization=bearer({"email": "x@y"})))
             self.assertEqual(deny_code(h.run(event)[0]), "principal_unresolved")
 
+    def test_user_jwt_header_and_claim_are_configurable(self):
+        with Harness(REVA_USER_JWT_HEADER="X-User-Token",
+                     REVA_USER_CLAIM="preferred_username") as h:
+            h.server.queue(200, {"decision": True, "token": "minted"})
+            event = mcp_event("srv___t", {}, headers=headers(
+                authorization=False,
+                **{"X-User-Token": "Bearer " + make_jwt(
+                    {"preferred_username": "bob", "sub": "ignored"})}))
+            out, _ = h.run(event)
+            self.assertFalse(denied(out))
+            self.assertEqual(h.body["principal"]["id"], "bob")
+            self.assertEqual(h.server.header("Authorization")[:7], "Bearer ")
+
 
 class Enforcement(unittest.TestCase):
     def test_a_policy_deny_is_enforced(self):
@@ -351,9 +364,8 @@ class A2aAndRuntime(unittest.TestCase):
             self.assertEqual(h.server.header("X-Reva-Thread-Id"), "ctx-7")
             self.assertEqual(body["session"], {"id": "ctx-7"})
 
-    def test_a2a_metadata_reaches_the_context_by_name_and_through_the_map(self):
-        with Harness(REVA_CONTEXT_MAP='{"countries": "Org_req_countries", "years": "Org_req_years"}'
-                     ) as h:
+    def test_a2a_metadata_reaches_the_context_under_its_own_names(self):
+        with Harness() as h:
             event = http_event("/agent-a/invocations", a2a_payload(), headers=headers())
             payload = json.loads(base64.b64decode(event["http"]["gatewayRequest"]["body"]))
             payload["params"]["message"]["metadata"] = {
@@ -361,21 +373,9 @@ class A2aAndRuntime(unittest.TestCase):
             event = http_event("/agent-a/invocations", payload, headers=headers())
             h.run(event)
             context = h.body["context"]
-            self.assertEqual(context["Org_req_countries"], ["ES", "PT"])   # renamed by the map
-            self.assertEqual(context["countries"], ["ES", "PT"])           # and under its own name
+            self.assertEqual(context["countries"], ["ES", "PT"])
             self.assertEqual(context["traceNote"], "stays here")
-            self.assertNotIn("Org_req_years", context)                     # an empty set
-            self.assertNotIn("years", context)
-
-    def test_the_body_context_can_be_turned_off_and_the_map_still_works(self):
-        with Harness(REVA_CONTEXT_FROM_BODY="false",
-                     REVA_CONTEXT_MAP='{"countries": "Org_req_countries"}') as h:
-            payload = a2a_payload()
-            payload["params"]["message"]["metadata"] = {
-                "countries": ["ES"], "traceNote": "stays here"}
-            h.run(http_event("/agent-a/invocations", payload, headers=headers()))
-            self.assertEqual(h.body["context"], {"Org_req_countries": ["ES"]})
-            self.assertNotIn("traceNote", json.dumps(h.body))
+            self.assertNotIn("years", context)                             # an empty set
 
     def test_an_a2a_deny_is_a_jsonrpc_error_with_the_request_id_base64_encoded(self):
         with Harness() as h:

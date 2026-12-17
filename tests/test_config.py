@@ -52,10 +52,13 @@ class TolerantParsing(unittest.TestCase):
         self.assertEqual(build(REVA_TARGETS='{"a": {"id": "b", "kind": "skip"}}').errors, ())
 
 
-class BodyContext(unittest.TestCase):
-    def test_pairs_from_the_request_body_are_sent_unless_turned_off(self):
-        self.assertTrue(build().context_from_body)
-        self.assertFalse(build(REVA_CONTEXT_FROM_BODY="false").context_from_body)
+class IdentitySettings(unittest.TestCase):
+    def test_user_jwt_header_and_claim_defaults_and_overrides(self):
+        bare = Settings.from_env({})
+        self.assertEqual((bare.user_jwt_header, bare.user_claim), ("Authorization", "sub"))
+        cfg = build(REVA_USER_JWT_HEADER="X-User-Token", REVA_USER_CLAIM="email")
+        self.assertEqual((cfg.user_jwt_header, cfg.user_claim), ("X-User-Token", "email"))
+        self.assertEqual(build(REVA_USER_JWT_HEADER="  ").user_jwt_header, "Authorization")
 
 
 if __name__ == "__main__":

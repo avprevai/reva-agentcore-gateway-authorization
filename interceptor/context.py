@@ -35,7 +35,7 @@ MAX_NOTES = 20
 # conversation / hops / messages / chathistory: RTG-owned history. If the caller
 # supplies them, RTG keeps them and will not attach what it recorded. The old
 # DynamoDB history path set context.hops / context.conversation explicitly;
-# reserve the names so a body or REVA_CONTEXT_MAP cannot reintroduce them.
+# reserve the names so a body cannot reintroduce them.
 RESERVED = frozenset((
     "action", "authkey", "chathistory", "conversation", "endpointtype", "endpointurl",
     "history", "hops", "issuer", "messages", "onbehalfof", "originurl", "origintype",
@@ -205,35 +205,25 @@ def _json_value_len(value: Any) -> int:
     return size + sum(_json_value_len(item) for item in value)
 
 
-def build_context(sources: Sequence[Mapping[str, Any]],
-                  pinned: Optional[Mapping[str, Any]] = None
-                  ) -> Tuple[Dict[str, Any], List[str]]:
-    """(context, left out). `pinned` pairs are the operator's own (REVA_CONTEXT_MAP): they
-    replace a body pair of the same name and are first in line for the 64 pairs / 512 bytes."""
+def build_context(sources: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, Any], List[str]]:
+    """(context, left out): the pairs of the sources, kept to 64 pairs / 512 bytes."""
     merged: Dict[str, Any] = {}
-    chosen: Dict[str, Any] = {}
     dropped: List[str] = []
     extra = [0]
     for source in sources:
         if isinstance(source, dict) and source:
             _flatten(source, "", merged, dropped, extra, 1)
-    if pinned:
-        _flatten(dict(pinned), "", chosen, dropped, extra, 1)
-        for name in chosen:
-            merged.pop(name, None)
 
     context: Dict[str, Any] = {}
     size = 2
-    for group in (chosen, merged):
-        for name in sorted(group):
-            value = group[name]
-            added = (_json_string_len(name) + 1 + _json_value_len(value)
-                     + (1 if context else 0))
-            if len(context) < MAX_PAIRS and size + added <= MAX_BYTES:
-                context[name] = value
-                size += added
-            else:
-                _note(dropped, f"{name} (does not fit)", extra)
+    for name in sorted(merged):
+        value = merged[name]
+        added = _json_string_len(name) + 1 + _json_value_len(value) + (1 if context else 0)
+        if len(context) < MAX_PAIRS and size + added <= MAX_BYTES:
+            context[name] = value
+            size += added
+        else:
+            _note(dropped, f"{name} (does not fit)", extra)
     if extra[0]:
         dropped.append(f"and {extra[0]} more")
     return context, dropped

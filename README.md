@@ -27,7 +27,7 @@ agent ──► AgentCore Gateway ──► [ this Lambda ] ──► target (MC
 7. [Reference](#reference): [what it governs](#what-it-governs), [context variables](#context-variables),
    [who is calling](#who-is-calling-token-enrich),
    [history](#history), [failure behaviour](#failure-behaviour), [configuration](#configuration)
-8. [Example: renamed tools and a prefixed policy store](#example-renamed-tools-and-a-prefixed-policy-store)
+8. [Example: renamed tools](#example-renamed-tools)
 9. [Troubleshooting](#troubleshooting)
 10. [Tests](#tests) and [what is not in v1](#not-in-v1)
 
@@ -215,8 +215,8 @@ cannot reach the RTG denies every call with `rtg_unavailable`.
 
 ### 5. Set the environment variables
 
-**Console:** Configuration tab → Environment variables → Edit → Add environment variable. Values that are JSON
-(`REVA_TARGETS`, `REVA_CONTEXT_MAP`) go on one line.
+**Console:** Configuration tab → Environment variables → Edit → Add environment variable. A value that is JSON
+(`REVA_TARGETS`) goes on one line.
 
 One variable is recommended: **`REVA_TOKEN_SECRET`**, set to the secret's full ARN (step 1). No variable is strictly
 required: the host is `https://api.reva.ai`, the token is looked up by the name `reva/secrets` if the variable is not
@@ -229,7 +229,6 @@ set, and the RTG is called with `X-API-Token: Bearer <token>`. Set these as your
 | `REVA_BASE_URL` | the RTG is not at `https://api.reva.ai` |
 | `REVA_AUTH_MODE=bearer` | the RTG expects the gateway credential in `Authorization: Bearer` instead of `X-API-Token: Bearer` |
 | `REVA_TARGETS` | a gateway target's name differs from the tool or agent id in your policy store |
-| `REVA_CONTEXT_MAP` | a policy reads a value from the call under another name than the call's own (see [context variables](#context-variables)) |
 
 For the first run, also set `REVA_MONITOR_MODE=true` (a deny is logged but the call still goes through) and
 `REVA_DEBUG=true` (logs the event's shape and the RTG request; it contains prompts). Remove both before real use.
@@ -320,43 +319,81 @@ The template [cloudformation/agentcore-gateway-interceptor.json](cloudformation/
 does setup steps 1 to 4 and 6 in one stack. Attaching the interceptor to the gateway (step 7) and updating the agents
 (step 8) stay manual: CloudFormation cannot change a gateway it did not create.
 
+Every name and the permissions boundary come from you, so your own naming rules apply. The template has no built-in
+names for the function, roles or policies.
+
 | The stack creates | Name |
 |---|---|
-| Secrets Manager secret for the RTG token | `reva/secrets`, holding `{"RTG_TOKEN": "abc"}` (parameter `TokenSecretName`) |
-| Lambda function, its execution role and log group | generated names |
-| Permission for the gateway to invoke the function | only when you set `GatewayServiceRoleName` |
+| Lambda function | `FunctionName` |
+| Its execution role, with the permissions boundary | `ExecutionRoleName` |
+| Managed policy on that role (own logs, read the token secret, decrypt it with your KMS key) | `<PolicyNamePrefix>ACCESS` |
+| Secrets Manager secret for the RTG token, encrypted with your KMS key | `TokenSecretName` |
+| Log group | generated name |
+| Invoke permission on the gateway's service role | only with `GatewayServiceRoleName`: policy `<PolicyNamePrefix>INVOKE` |
+| The gateway service role itself | only with `CreateGatewayServiceRole=true` |
+| S3 bucket, fetch function, its role and policy | only with `CodeSource=GitHub` |
 
-**1. Put the zip in S3.** CloudFormation reads the code from a bucket in the stack's region. Build the zip as in step 3
-(get the code first, and upload the zip you build, not GitHub's own download), then upload it under a new key for each
-version:
+**What you provide.** These have no default, and the stack is rejected without them:
+
+| Parameter | What it is |
+|---|---|
+| `FunctionName` | name of the interceptor function |
+| `ExecutionRoleName` | name of the execution role the stack creates (with `CodeSource=GitHub`, the fetch role is this plus `_CODEFETCH`) |
+| `PolicyNamePrefix` | start of the managed policy names; the stack adds `ACCESS`, `INVOKE` and `CODE` |
+| `PermissionsBoundaryArn` | ARN of the permissions boundary policy, set on every role the stack creates |
+| `TokenSecretName` | name of the secret to create (leave it empty only when you give an existing secret) |
+| `TokenSecretKmsKeyArn` | ARN of your customer-managed KMS key (the key, not an alias); required when the stack creates the secret |
+
+The boundary must allow what the function uses: `secretsmanager:GetSecretValue`, `kms:Decrypt`, `logs:CreateLogStream`
+and `logs:PutLogEvents` (plus `s3:PutObject` and `s3:DeleteObject` with `CodeSource=GitHub`). The key policy must let
+the execution role decrypt. Use `--capabilities CAPABILITY_NAMED_IAM`, because the roles and policies have fixed names.
+
+**1. Create the stack.** Build the zip as in step 3 (get the code first, and use the zip you build, not GitHub's own
+download), then create the stack. With the default `CodeSource=LocalZip` the function starts with a placeholder and you
+upload the zip in the next step.
 
 ```bash
-zip -r interceptor.zip handler.py interceptor -x "*__pycache__*"
-aws s3 cp interceptor.zip s3://<bucket>/interceptor-1.0.0.zip --region <region>
+aws cloudformation create-stack --stack-name reva-agentcore-interceptor --region <region> \
+  --template-body file://cloudformation/agentcore-gateway-interceptor.json \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameters \
+    ParameterKey=FunctionName,ParameterValue=<function name> \
+    ParameterKey=ExecutionRoleName,ParameterValue=<role name> \
+    ParameterKey=PolicyNamePrefix,ParameterValue=<policy name prefix> \
+    ParameterKey=PermissionsBoundaryArn,ParameterValue=<boundary policy arn> \
+    ParameterKey=TokenSecretName,ParameterValue=<secret name> \
+    ParameterKey=TokenSecretKmsKeyArn,ParameterValue=<kms key arn> \
+    ParameterKey=GatewayServiceRoleName,ParameterValue=<gateway service role name>
+aws cloudformation wait stack-create-complete --stack-name reva-agentcore-interceptor --region <region>
 ```
 
-**2. Deploy the stack.** In the console: CloudFormation → Create stack → upload the template file.
+`GatewayServiceRoleName` is optional: the stack attaches the invoke permission to that existing role. Add
+`ParameterKey=CreateGatewayServiceRole,ParameterValue=true` to have the stack create the role instead (boundary, a trust
+policy for the AgentCore Gateway of this account and region, and only the invoke permission; add your targets'
+permissions to it yourself). Leave the name out to add the permission yourself (step 6).
+
+To let the stack fetch the code from GitHub instead of uploading it (no zip to build), add
+`ParameterKey=CodeSource,ParameterValue=GitHub`: the stack creates an S3 bucket and downloads the repository archive
+into it. Skip the next step in that case.
+
+**2. Upload the code** (`CodeSource=LocalZip`):
 
 ```bash
-aws cloudformation deploy --template-file cloudformation/agentcore-gateway-interceptor.json \
-  --stack-name reva-agentcore-interceptor --capabilities CAPABILITY_IAM --region <region> \
-  --parameter-overrides CodeS3Bucket=<bucket> CodeS3Key=interceptor-1.0.0.zip \
-  GatewayServiceRoleName=<name of your gateway's service role>
+aws lambda update-function-code --function-name <function name> --zip-file fileb://interceptor.zip --region <region>
+aws lambda wait function-updated --function-name <function name> --region <region>
 ```
 
-Leave out `GatewayServiceRoleName` if you would rather add the invoke permission yourself (step 6).
-
-**3. Set the real token.** The secret is created with the placeholder value `abc`. Replace it: Secrets Manager → `reva/secrets`
-→ Retrieve secret value → Edit, and keep the field name `RTG_TOKEN`. Or from a shell (the token is not echoed or
-stored in the shell history):
+**3. Set the real token.** The secret is created with a generated value that the RTG rejects. Replace it, keeping the
+field name `RTG_TOKEN` (or whatever you set in `TokenSecretKey`). The person running this needs `kms:GenerateDataKey`
+and `kms:Decrypt` on the key.
 
 ```bash
-read -rs RTG_TOKEN && aws secretsmanager put-secret-value --secret-id reva/secrets --region <region> \
+read -rs RTG_TOKEN && aws secretsmanager put-secret-value --secret-id <secret name> --region <region> \
   --secret-string "{\"RTG_TOKEN\": \"$RTG_TOKEN\"}" && unset RTG_TOKEN
 ```
 
-The function uses the new value within 5 minutes. Until then the RTG rejects `abc` and calls are denied; keep `FailOpen`
-at its default `false`, because with `true` a rejected token would let calls through unchecked.
+The function uses the new value within 5 minutes. Until then calls are denied; keep `FailOpen` at its default `false`,
+because with `true` a rejected token would let calls through unchecked.
 
 **4. Attach the interceptor.** The stack's `InterceptorConfiguration` output is the `interceptors.json` of step 7:
 
@@ -367,38 +404,39 @@ aws cloudformation describe-stacks --stack-name reva-agentcore-interceptor --reg
 
 Then run step 7's `update-gateway` with it, update the agents (step 8) and check it works ([verify it](#verify-it)).
 
-Parameters that matter most (the others map to the `REVA_*` settings in the [configuration](#configuration) table and
-all have defaults):
+Other parameters (all have defaults; most map to the `REVA_*` settings in the [configuration](#configuration) table):
 
 | Parameter | Default | |
 |---|---|---|
-| `CodeS3Bucket`, `CodeS3Key` | required, `interceptor.zip` | where the zip is |
+| `CodeSource`, `GitHubZipUrl`, `CodeBucketName` | `LocalZip`, the repository's `main` archive, a generated name | how the code gets in; the last two apply to `GitHub` only |
+| `TokenSecretKey` | `RTG_TOKEN` | the field inside the secret that holds the token |
+| `ExistingTokenSecretName` or `ExistingTokenSecretArn` | empty | use a secret that already exists instead of creating one (give one, not both; no secret is created) |
 | `RtgBaseUrl`, `RtgAuthMode` | `https://api.reva.ai`, `api-token` | the RTG and how the token is sent |
-| `TargetsJson`, `ContextMapJson` | `{}`, `{}` | `REVA_TARGETS` and `REVA_CONTEXT_MAP` |
+| `UserClaim`, `PromptKey` | `sub`, `content` | the JWT claim that identifies the user, and the RTG prompt field |
+| `TargetsJson` | `{}` | `REVA_TARGETS` |
 | `MonitorMode`, `FailOpen`, `DebugLogging` | `false` | the first run's `MonitorMode=true` logs denials without blocking |
-| `GatewayServiceRoleName` | empty | the gateway's service role, to give it permission to invoke the function |
 
 Good to know:
-- The stack fails if a secret named `reva/secrets` already exists in the region. Change `TokenSecretName`, or delete
-  the existing one. Two stacks in one region need different secret names.
-- To update the code (redeploy): zip → upload under a **new** `CodeS3Key` →
-  `cloudformation deploy` with that key (and your existing parameters). See
-  [CLOUDFORMATION_SETUP.md — Updating the interceptor code later](CLOUDFORMATION_SETUP.md#updating-the-interceptor-code-later-redeploy).
-  Editing the secret's value is not undone by a stack update.
-- Hop history lives in the RTG and is unaffected by deleting the stack. Secrets Manager keeps a deleted secret for a
-  recovery period, so a stack re-created straight away may need a different `TokenSecretName`.
+- Role and policy names are global to the account, so a second stack needs a different `FunctionName`,
+  `ExecutionRoleName` and `PolicyNamePrefix`.
+- The secret is kept when the stack is deleted. To redeploy under the same name, delete the secret first (Secrets
+  Manager otherwise holds a deleted secret for its recovery period).
+- To update the code with `LocalZip`, run step 2 again. With `GitHub`, change `GitHubZipUrl` (for example to a tag or
+  commit) and update the stack: a stack update with an unchanged URL does not fetch again.
+- Editing the secret's value is not undone by a stack update.
+- Hop history lives in the RTG and is unaffected by deleting the stack.
 
 ## What agents must send
 
 | | Required | Why |
 |---|---|---|
-| `Authorization: Bearer <user JWT>`, and `passRequestHeaders: true` on the gateway | yes on the UI entry hop; send on nested hops when the runtime forwards it | token enrich: RTG reads the user from the JWT (`REVA_USER_CLAIM`) |
+| the user's JWT in `REVA_USER_JWT_HEADER` (default `Authorization: Bearer <user JWT>`), and `passRequestHeaders: true` on the gateway | yes on the UI entry hop; send on nested hops when the runtime forwards it | token enrich: RTG reads the user from the JWT (`REVA_USER_CLAIM`) |
 | the same W3C **`traceparent`** on every call of one prompt | yes | correlates hops so the RTG can attach earlier history. An OpenTelemetry-instrumented HTTP client normally propagates it; check yours |
 | a **session/thread id** on the UI chat turn: `X-Reva-Session-Id` (preferred), or `X-Reva-Thread-Id`, or A2A `contextId`, or `Mcp-Session-Id` | yes for multi-turn chat + summarize | links prompts of one chat. Only `X-Reva-Session-Id` / `X-Reva-Thread-Id` mark the entry RESPONSE for `/trace/summarize`. It is sent to the RTG on the first call only; nested hops (a txn token is present) send none. Without one, each prompt is its own chat |
 | `Txn-Token` from the prior allow on nested hops | yes for nested hops | token enrich: RTG derives Agent subject from the token. Inbound fallback order is `Txn-Token`, then `X-Transaction-Token`, then `X-Reva-Token` / `X-REVA-TOKEN`. Entry allow mints it via `X-Reva-Token-Request: transaction`; the interceptor injects `Txn-Token` + `X-REVA-TOKEN` on the request to the target. **Gateway target** `allowedRequestHeaders` and **Runtime** `requestHeaderAllowlist` must include those names or AgentCore drops them before the agent sees them |
 | `X-Reva-Approval-Token` when retrying a wait-mode ask | when retrying after an approval-required deny | Compact approval token from a prior ask refusal (also returned as this response header, and as `approval_token` / JSON-RPC `error.data.approval_token`). The interceptor forwards it to RTG and clears it before the upstream hop so the token is not passed on. A token is reusable until it expires. Gateway / Runtime allowlists must include `X-Reva-Approval-Token` for the retry to reach the interceptor. |
 | `X-Reva-Approval-Message` | (response only) | Obligation ask reason (`ask_details`) on a wait-mode deny, alongside `ask_reason` in the body / JSON-RPC `error.data`. Not sent on the retry. |
-| values a policy needs to see (countries, clients, ...) in the call: **tool arguments** for a tool call, the **`metadata`** of the request, message or parts for an agent call | only where a policy reads them | sent under their own names ([context variables](#context-variables)); `REVA_CONTEXT_MAP` renames chosen keys to the attributes a policy reads |
+| values a policy needs to see (countries, clients, ...) in the call: **tool arguments** for a tool call, the **`metadata`** of the request, message or parts for an agent call | only where a policy reads them | sent under their own names ([context variables](#context-variables)), which is what a policy reads |
 | hop lists, conversation blocks, prior `session.messages`, turn numbers | **no** | kept by the RTG; the interceptor only sends `session.id` |
 
 An A2A call carries its extra values like this:
@@ -544,7 +582,7 @@ policy can match on them, for example *refuse this tool when `priority` is `high
 
 `model`, `messages` and `tools` are not context: the model is the resource and the messages are the prompt.
 Everything in the fields above goes to the RTG (a tool's arguments already travel in the prompt), so keep out of
-them anything you do not want evaluated, or set `REVA_CONTEXT_FROM_BODY=false`.
+them anything you do not want evaluated.
 
 - A nested object becomes dotted names: `{"customer": {"tier": "gold"}}` is sent as `customer.tier`.
 - When a name appears more than once, the more specific one wins: a part's metadata over the message's over the
@@ -557,9 +595,6 @@ them anything you do not want evaluated, or set `REVA_CONTEXT_FROM_BODY=false`.
 - A call carries at most 64 pairs and 512 bytes of JSON in all. When there is more, the pairs that fit are sent,
   taken in alphabetical order of name, and the rest are left out.
 - Context is sent on every call, first or later hop, and describes that call.
-- `REVA_CONTEXT_MAP` copies chosen keys to the attribute names a policy reads (`countries` becomes
-  `Acme_req_countries`). Mapped pairs follow the same rules, replace a body pair of the same name, and
-  are first in line for the 64 pairs and 512 bytes.
 - The RTG refuses a whole request when one pair is outside what it reads. The pairs are filtered first; if the RTG
   still answers `400` to a request carrying context, the call is evaluated once more without it.
 - With `REVA_DEBUG=true` the log lists, by name and reason and never by value, the pairs that were left out
@@ -569,7 +604,7 @@ them anything you do not want evaluated, or set `REVA_CONTEXT_FROM_BODY=false`.
 
 | | Where it comes from |
 |---|---|
-| **principal** (`User`) | the bearer JWT's `REVA_USER_CLAIM` (default `sub`), when `Authorization` is present. |
+| **principal** (`User`) | the bearer JWT's `REVA_USER_CLAIM` (default `sub`), when `REVA_USER_JWT_HEADER` (default `Authorization`) is present. |
 | **subject (UI entry hop)** | `User` from the JWT (body includes `subject` / `principal`), `transmission.role` is `user`. |
 | **subject (nested hop)** | derived by the RTG from `Txn-Token` (body omits subject/principal and the thread id; `transmission.role` is the call's own, `agent` by default). Send the user JWT as well when the runtime forwards it (`Authorization` + txn). |
 | **groups** | optional: the claim in `REVA_GROUPS_CLAIM` becomes `UserGroup` parents of the user (entry hop only). |
@@ -681,16 +716,15 @@ Everything is an environment variable.
 |---|---|---|
 | `REVA_BASE_URL` | `https://api.reva.ai` | RTG base URL; the path is fixed |
 | `REVA_TOKEN_SECRET`, `REVA_TOKEN_SECRET_KEY` | `reva/secrets`, `RTG_TOKEN` | the Secrets Manager secret holding the RTG credential. **Recommended: set `REVA_TOKEN_SECRET` to the secret's full ARN**; the name is only the fallback, and a secret in another account needs its ARN (see "Several AWS accounts"). It is read on the first evaluated call and every 5 minutes. A plaintext secret is the token; a JSON secret is read at the key. `REVA_TOKEN` is not read: setting it is a configuration error |
-| `REVA_AUTH_MODE` | `api-token` | `api-token` sends `X-API-Token: Bearer <token>` (the user's JWT stays on `Authorization`); `bearer` sends the token as `Authorization: Bearer` (+ `policyStoreId` if set). The summarize call always uses `Authorization: Bearer` |
+| `REVA_AUTH_MODE` | `api-token` | `api-token` sends `X-API-Token: Bearer <token>` (the user's JWT stays on `REVA_USER_JWT_HEADER`, default `Authorization`); `bearer` sends the token as `Authorization: Bearer` (+ `policyStoreId` if set). The summarize call always uses `Authorization: Bearer` |
 | `REVA_POLICY_STORE_ID` | | optional; sent as `policyStoreId` in bearer mode. Normally unnecessary: the edge gateway takes the store from the token. Needed when the RTG is called directly |
 | `REVA_VERIFY_USER_SCOPE`, `REVA_ORIGIN_APP` | off | send `X-Reva-Verification-Codes: CODE_USER_SCOPE` and `X-API-Origin-App` for the edge's known-user check. `REVA_VERIFY_USER_SCOPE=true` needs `REVA_ORIGIN_APP` (otherwise a configuration error) |
 | `REVA_PROMPT_KEY` | `userQuery` | name of the prompt field in `transmission` (older stores use `content`) |
 | `REVA_TIMEOUT_SECONDS`, `REVA_RETRIES`, `REVA_SAFETY_MARGIN_MS` | `15`, `1`, `2000` | per-attempt timeout, retries, time kept back from the Lambda's own deadline |
+| `REVA_USER_JWT_HEADER` | `Authorization` | request header that carries the user's JWT as `Bearer <token>` (the name and the scheme are matched without regard to case). Change it when `Authorization` holds a gateway key rather than the end-user JWT |
 | `REVA_USER_CLAIM` | `sub` | principal claim |
 | `REVA_GROUPS_CLAIM` | off | list claim → `UserGroup` parents |
 | `REVA_TARGETS` | `{}` | per-target `id` alias, `endpoint`, `kind: skip` |
-| `REVA_CONTEXT_FROM_BODY` | `true` | send the name/value pairs of the request body as context (see [context variables](#context-variables)); `false` sends only what `REVA_CONTEXT_MAP` names |
-| `REVA_CONTEXT_MAP` | `{}` | `{"<argument>": "<Cedar context attribute>"}`: sends a call's argument under the attribute name a policy reads. A tool call's arguments are `params.arguments`; an agent call's (A2A) are the `metadata` of the message, the send params and the request. Empty values are dropped; a mapped pair replaces a body pair of the same name |
 | `REVA_UNCLASSIFIED` | `skip` | `deny` refuses HTTP traffic that is neither A2A nor `/<target>/invocations` |
 | `REVA_UNKNOWN_RESOURCE` | `deny` | `unknown` sends `unknown-*` ids instead (reads as allow at the RTG) |
 | `REVA_EVAL_BUILTIN_TOOLS` | `false` | evaluate the gateway's own search tool |
@@ -702,41 +736,36 @@ Everything is an environment variable.
 | `REVA_DENY_MESSAGE`, `REVA_DENY_STATUS` | generic message, `403` | |
 | `REVA_DEBUG` | `false` | log the event's shape and the RTG request body (it contains prompts: development only) |
 
-## Example: renamed tools and a prefixed policy store
+## Example: renamed tools
 
 A setup that follows the txn-token contract (a `traceparent`, the user's JWT, a thread id on the entry hop, and
-`Txn-Token` on nested hops) needs only a mapping. Two things in this example differ from the defaults:
-the policy store knows the tool server as `acme-mcp` (the gateway target is `acme-tools`), and it prefixes Cedar
-attributes with `Acme_` (see `tests/test_example_profile.py`):
+`Txn-Token` on nested hops) needs only a mapping. One thing in this example differs from the defaults: the
+policy store knows the tool server as `acme-mcp` (the gateway target is `acme-tools`) (see
+`tests/test_example_profile.py`):
 
 ```
 REVA_BASE_URL=https://<your RTG host>   REVA_AUTH_MODE=bearer
 REVA_PROMPT_KEY=content
 REVA_TARGETS={"acme-tools": {"id": "acme-mcp"}}
-REVA_CONTEXT_MAP={"countries": "Acme_req_countries", "tax_years": "Acme_req_tax_years",
-                  "clients": "Acme_req_clients", "service_lines": "Acme_req_service_lines",
-                  "ent_countries": "Acme_ent_countries", "ent_clients": "Acme_ent_clients",
-                  "ent_clearance": "Acme_ent_clearance"}
 ```
 
-Why the last two settings exist, and when you would not need them:
+Why the last setting exists, and when you would not need it:
 
 - `REVA_TARGETS` renames the gateway target `acme-tools` to `acme-mcp`, the server name the policy store knows its
   tools by. A tool id that matches no entity is not denied: no permit and no forbid match it, so it reads as an
   allow. A customer who registers tools as `<gateway target>/<tool>` needs no alias.
-- `REVA_CONTEXT_MAP` copies a call's arguments into the Cedar attributes the policies read (`countries` becomes
-  `Acme_req_countries`). The interceptor sends a call's arguments and metadata under their own names too,
-  but this store's policies read the prefixed names, so a scope `forbid ... when` needs the map to match. Policies
-  that read the call's own names need no map. A tool call carries its arguments in `params.arguments`. An agent
-  call (A2A `message/send`) has no argument map, so the caller's free-form `metadata` plays that part: it is read
-  from the message, the send params and the request, the most specific winning a repeated key. An agent that wants
-  a scope policy to judge its hand-off puts the values in `metadata` under names the map lists.
+
+A call's values reach the policies under their own names ([context variables](#context-variables)), so a scope
+`forbid ... when` reads those names. A tool call carries its arguments in `params.arguments`. An agent call (A2A
+`message/send`) has no argument map, so the caller's free-form `metadata` plays that part: it is read from the
+request, the message and its parts, the most specific winning a repeated key. An agent that wants a scope policy to
+judge its hand-off puts the values in `metadata` under the names the policy reads.
 
 There is no store id in the block: the edge gateway reads it from the token. The token itself is in the Secrets
 Manager secret (`reva/secrets`), not in the block.
 
 Scope values reach the RTG as context: a tool call's arguments or an agent call's A2A `metadata`, under their own
-names and, where `REVA_CONTEXT_MAP` names them, under the policy's attribute names. Agents do not assert hop lists,
+names. Agents do not assert hop lists,
 conversation blocks, or scope blocks.
 
 ## Troubleshooting
@@ -746,16 +775,16 @@ The Lambda's log group is `/aws/lambda/<function name>`. Useful lines have an `e
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| every call denied, `config_error` | a bad environment variable; the log line names it. Usual suspects: JSON that does not parse in `REVA_TARGETS` or `REVA_CONTEXT_MAP`, a leftover `REVA_TOKEN` (the token now comes from Secrets Manager) | fix or delete the variable |
+| every call denied, `config_error` | a bad environment variable; the log line names it. Usual suspects: JSON that does not parse in `REVA_TARGETS`, a leftover `REVA_TOKEN` (the token now comes from Secrets Manager) | fix or delete the variable |
 | every call denied, `token_unavailable` | the secret cannot be read: it does not exist under that name in the function's region, the role lacks `secretsmanager:GetSecretValue` on it (or `kms:Decrypt` on its key), or a JSON secret has no field `RTG_TOKEN`; for another account's secret, its resource policy or its key's policy does not allow the role | step 1 and step 2; the log line's reason names the cause |
 | `missing_authorization` | the gateway is not passing headers, or a call has neither a bearer JWT nor a txn token | step 7: `passRequestHeaders: true`; send the user JWT (and txn token on nested hops) |
 | `invalid_authorization` or `principal_unresolved` | the token is not a JWT, or has no `sub` (or the claim in `REVA_USER_CLAIM`) | send the user's JWT; set `REVA_USER_CLAIM` |
 | `rtg_unavailable` | the RTG cannot be reached from the Lambda, or is slow | check the URL, a VPC without internet, and `REVA_TIMEOUT_SECONDS` against the function timeout |
 | `rtg_unavailable` with status `401` in the log | wrong token or auth mode (with `REVA_FAIL_OPEN=true` these calls would pass instead) | the value of the secret (it may take 5 minutes to be picked up), `REVA_AUTH_MODE` |
 | `rtg_rejected` (the RTG answers `400`) | the request is invalid for the store: the prompt key, or a context attribute the schema does not declare | `REVA_PROMPT_KEY`; check what is sent as context (`REVA_DEBUG` shows the body and names what was left out). A `400` caused by context alone is retried without it |
-| everything is allowed although a policy should block it | the resource id matches no entity in the store, the policy reads an attribute nobody sends, or `REVA_MONITOR_MODE` is on | `REVA_TARGETS`; `REVA_CONTEXT_MAP` and the agents' arguments/`metadata`; turn monitor mode off |
+| everything is allowed although a policy should block it | the resource id matches no entity in the store, the policy reads an attribute nobody sends, or `REVA_MONITOR_MODE` is on | `REVA_TARGETS`; the agents' arguments/`metadata`; turn monitor mode off |
 | nested hop still sends User (`subjectSource: user` / `subjectType: User`) | no `Txn-Token` on that hop: either RTG did not mint one, the interceptor did not inject it, AgentCore stripped it (missing allowlists), or the agent did not forward it | On the **entry** allow log: `pass_request` with `hasTxn` / `txnInjected` / `headerNames`. Add `Txn-Token` and `X-REVA-TOKEN` to the target's `allowedRequestHeaders` and the Runtime's `requestHeaderAllowlist`. Agent must read inbound txn and send it on nested gateway calls (`X-Reva-Agent-Id` alone is not enough) |
-| a scope policy never fires on an agent-to-agent call | the values are not in the `metadata`, their names differ from the policy's (and are not in `REVA_CONTEXT_MAP`), or the value was left out by a [context rule](#context-variables) (a decimal, a name like `password`, more than 512 bytes) | see [what agents must send](#what-agents-must-send); `REVA_DEBUG` names what was left out |
+| a scope policy never fires on an agent-to-agent call | the values are not in the `metadata`, their names differ from the policy's, or the value was left out by a [context rule](#context-variables) (a decimal, a name like `password`, more than 512 bytes) | see [what agents must send](#what-agents-must-send); `REVA_DEBUG` names what was left out |
 | the gateway reports it cannot invoke the interceptor | the gateway's role lacks `lambda:InvokeFunction` on the function | step 6 |
 
 ## Tests

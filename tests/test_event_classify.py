@@ -3,6 +3,7 @@ import json
 import unittest
 
 from interceptor.classify import Call, Reject, Skip, classify
+from interceptor.context import build_context
 from interceptor.event import EventError, parse_event
 
 from .support import a2a_payload, http_event, mcp_event, settings
@@ -69,7 +70,7 @@ class McpClassification(unittest.TestCase):
         self.assertEqual(call.resource, {"type": "Tool", "id": "acme-tools/query_payroll",
                                          "name": "query_payroll"})
         self.assertEqual(call.prompt, '{"countries":["ES"]}')
-        self.assertEqual(call.arguments, {"countries": ["ES"]})
+        self.assertEqual(build_context(call.context_sources)[0], {"countries": ["ES"]})
 
     def test_tool_without_arguments_uses_the_tool_name_as_prompt(self):
         self.assertEqual(self.classify(mcp_event("srv___ping_db")).prompt, "ping_db")
@@ -163,26 +164,29 @@ class HttpClassification(unittest.TestCase):
         other["method"] = "tasks/get"
         self.assertIsInstance(self.classify(http_event("/agent-b/invocations", other)), Skip)
 
-    def test_a2a_metadata_is_the_calls_arguments(self):
+    def test_a2a_metadata_is_the_calls_context(self):
         payload = a2a_payload()
         payload["metadata"] = {"countries": ["XX"], "from_request": 1}
         payload["params"]["metadata"] = {"countries": ["YY"], "from_params": 2}
         payload["params"]["message"]["metadata"] = {"countries": ["ES", "PT"], "clients": ["ACME"]}
         call = self.classify(http_event("/acme-analytics/invocations", payload))
-        # all three holders are read; the most specific one wins a repeated key
-        self.assertEqual(call.arguments, {"countries": ["ES", "PT"], "clients": ["ACME"],
-                                          "from_request": 1, "from_params": 2})
+        # the send params' and the message's metadata are read; the more specific one wins a
+        # repeated key. A `metadata` on the JSON-RPC envelope itself is not part of the call.
+        self.assertEqual(build_context(call.context_sources)[0],
+                         {"countries": ["ES", "PT"], "clients": ["ACME"], "from_params": 2})
 
-    def test_a2a_without_usable_metadata_has_no_arguments(self):
-        self.assertEqual(self.classify(http_event("/a/invocations", a2a_payload())).arguments, {})
+    def test_a2a_without_usable_metadata_has_no_context(self):
+        call = self.classify(http_event("/a/invocations", a2a_payload()))
+        self.assertEqual(build_context(call.context_sources)[0], {})
         payload = a2a_payload()
         payload["params"]["message"]["metadata"] = "not an object"
         payload["params"]["metadata"] = ["nor", "this"]
-        self.assertEqual(self.classify(http_event("/a/invocations", payload)).arguments, {})
+        call = self.classify(http_event("/a/invocations", payload))
+        self.assertEqual(build_context(call.context_sources)[0], {})
 
-    def test_a_plain_runtime_call_has_no_arguments(self):
+    def test_a_plain_runtime_call_has_no_context(self):
         call = self.classify(http_event("/x/invocations", {"prompt": "hi", "metadata": {"a": 1}}))
-        self.assertEqual(call.arguments, {})
+        self.assertEqual(build_context(call.context_sources)[0], {})
 
     def test_plain_runtime_call(self):
         call = self.classify(http_event("/my-agent/invocations", {"prompt": "hi there"}))

@@ -102,12 +102,11 @@ class Settings:
     safety_margin_ms: int = 2000
     prompt_key: str = "content"
     # identity
+    user_jwt_header: str = "Authorization"
     user_claim: str = "sub"
     groups_claim: str = ""
     # classification
     targets: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    context_map: Dict[str, str] = field(default_factory=dict)
-    context_from_body: bool = True
     unclassified: str = "skip"
     unknown_resource: str = "deny"
     eval_builtin_tools: bool = False
@@ -169,10 +168,6 @@ class Settings:
             if entry.get("kind", "") not in ("", "skip"):
                 errors.append(f"REVA_TARGETS[{name!r}].kind must be 'skip' or absent")
 
-        context_map = _json_object(env, "REVA_CONTEXT_MAP", errors)
-        if any(not isinstance(v, str) for v in context_map.values()):
-            errors.append("REVA_CONTEXT_MAP values must be strings")
-
         return cls(
             base_url=normalize_base_url(_text(env, "REVA_BASE_URL") or DEFAULT_BASE_URL),
             token_secret=_text(env, "REVA_TOKEN_SECRET") or DEFAULT_TOKEN_SECRET,
@@ -185,11 +180,11 @@ class Settings:
             retries=_number(env, "REVA_RETRIES", 1, errors, int, 0),
             safety_margin_ms=_number(env, "REVA_SAFETY_MARGIN_MS", 2000, errors, int, 0),
             prompt_key=_text(env, "REVA_PROMPT_KEY", "content") or "content",
+            user_jwt_header=_text(env, "REVA_USER_JWT_HEADER", "Authorization")
+            or "Authorization",
             user_claim=_text(env, "REVA_USER_CLAIM", "sub") or "sub",
             groups_claim=_text(env, "REVA_GROUPS_CLAIM"),
             targets={str(k): v for k, v in targets.items() if isinstance(v, dict)},
-            context_map={str(k): v for k, v in context_map.items() if isinstance(v, str)},
-            context_from_body=_bool(env, "REVA_CONTEXT_FROM_BODY", True),
             unclassified=unclassified,
             unknown_resource=unknown_resource,
             eval_builtin_tools=_bool(env, "REVA_EVAL_BUILTIN_TOOLS", False),
